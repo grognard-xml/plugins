@@ -2727,4 +2727,6 @@ def insert_heads(body_xml: str, insertions: list[tuple[int, str, str]]) -> str:
         out.append(atom)
         if HAN_RE.fullmatch(atom):
             han_count += 1
+    # A body fragment with no enclosing div never reaches a `</div>` to close these on.
+    out.extend("</div>" for _ in open_levels)
     return "".join(out)

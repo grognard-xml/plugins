@@ -114,6 +114,15 @@ def cli_main() -> None:
                 sources,
                 used_chapter_ids=[str(item) for item in used_chapter_ids],
             )
+        from kanripo_import.paragraph_align import insert_parallel_source_headings
+
+        body_with_heads, heads_inserted = insert_parallel_source_headings(
+            result["body_xml"], sources
+        )
+        if heads_inserted:
+            result["body_xml"] = body_with_heads
+            result["applied"] = True
+            result["heads_inserted"] = heads_inserted
         enrich_parallel_result(result, sources)
         json.dump(result, sys.stdout, ensure_ascii=False)
         sys.stdout.write("\n")

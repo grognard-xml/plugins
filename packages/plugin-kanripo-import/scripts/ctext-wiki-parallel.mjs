@@ -259,6 +259,17 @@ function chooseSection(sections, sectionQuery) {
   return hit;
 }
 
+/**
+ * The page's rows in order, section headings included, for the transfer to place `<head>`s from.
+ * `text` leaves the headings out: their characters are rarely in the juan, and in the punctuation
+ * tape they would only open gaps in the alignment.
+ */
+export function structureRows(rows) {
+  return rows
+    .filter((row) => row.text)
+    .map((row) => ({ kind: row.kind, text: row.text }));
+}
+
 async function fetchCtextWikiChapterParallel(url, options, html = null) {
   const pageHtml = html ?? (await fetchWikiHtml(url));
   const parsed = parseWikiPage(pageHtml);
@@ -275,6 +286,7 @@ async function fetchCtextWikiChapterParallel(url, options, html = null) {
       text,
       label: 'ctext: whole chapter',
       rowIds: contentRows.map((row) => row.id),
+      rows: structureRows(parsed.rows),
       sections: listWikiSections(pageHtml),
     };
   }
@@ -287,6 +299,7 @@ async function fetchCtextWikiChapterParallel(url, options, html = null) {
       label: `ctext: ${section.title || section.slug}`,
       section: section.title || section.slug,
       rowIds: section.rows.map((row) => row.id),
+      rows: structureRows([{ kind: 'heading', text: section.title }, ...section.rows]),
       sections: listWikiSections(pageHtml),
     };
   }
@@ -346,6 +359,7 @@ async function fetchCtextWikiResIndexParallel(wiki, url, options) {
 
   const parts = [];
   const rowIds = [];
+  const rows = [];
   const skipped = [];
   for (let index = 0; index < chapters.length; index += 1) {
     const chapter = chapters[index];
@@ -355,6 +369,7 @@ async function fetchCtextWikiResIndexParallel(wiki, url, options) {
       const result = await fetchCtextWikiChapterParallel(chapterUrl, {});
       parts.push(result.text);
       rowIds.push(...(result.rowIds || []));
+      rows.push(...(result.rows || []));
     } catch (error) {
       if (error instanceof Error && error.message.includes('No wiki content rows found')) {
         skipped.push(chapter.title || chapter.id);
@@ -375,6 +390,7 @@ async function fetchCtextWikiResIndexParallel(wiki, url, options) {
     text: parts.join(''),
     label: `ctext: ${parts.length} chapters${skippedNote}`,
     rowIds,
+    rows,
     sections: chapters.map((chapter) => ({
       id: chapter.id,
       slug: chapter.id,

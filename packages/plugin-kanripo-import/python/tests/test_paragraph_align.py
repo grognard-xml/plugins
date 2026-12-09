@@ -738,3 +738,58 @@ def test_tiny_orphan_before_a_match_is_claimed_by_the_following_citation():
     matches = align_paragraphs(refs, src)
     xml = apply_paragraph_scoped_sources(body, refs, matches, src)["body_xml"]
     assert "《洪" in xml and "《孝" in xml
+
+
+# --- #60: ctext section headings carried in the fetcher's rows -----------------------------
+
+from kanripo_import.paragraph_align import (  # noqa: E402
+    insert_parallel_source_headings,
+    source_paragraphs_from_rows,
+)
+
+_CTEXT_ROWS = [
+    {"kind": "heading", "text": "勸學"},
+    {"kind": "content", "text": "君子曰：學不可以已。青，取之於藍，而青於藍；冰，水為之，而寒於水。"},
+    {"kind": "heading", "text": "修身"},
+    {"kind": "content", "text": "見善，修然必以自存也；見不善，愀然必以自省也。"},
+]
+_JUAN = (
+    "<p>君子曰學不可以已青取之於藍而青於藍冰水為之而寒於水</p>"
+    "<p>見善修然必以自存也見不善愀然必以自省也</p>"
+)
+
+
+def test_source_paragraphs_from_rows_marks_only_heading_rows_as_headings():
+    paras = source_paragraphs_from_rows("ctext", _CTEXT_ROWS)
+    assert [(p["text"], p["heading"]) for p in paras][:2] == [
+        ("勸學", "section"),
+        ("君子曰：學不可以已。", None),
+    ]
+    assert [p["para_idx"] for p in paras] == list(range(len(paras)))
+
+
+def test_ctext_section_headings_land_before_their_paragraphs():
+    xml, inserted = insert_parallel_source_headings(
+        _JUAN, [{"label": "ctext: whole chapter", "rows": _CTEXT_ROWS}]
+    )
+    assert inserted == 2
+    assert xml == (
+        '<div type="section"><head type="section">勸學</head>'
+        "<p>君子曰學不可以已青取之於藍而青於藍冰水為之而寒於水</p></div>"
+        '<div type="section"><head type="section">修身</head>'
+        "<p>見善修然必以自存也見不善愀然必以自省也</p></div>"
+    )
+
+
+def test_ctext_heading_the_juan_already_has_is_not_added_again():
+    juan = "<head>勸學</head>" + _JUAN
+    xml, inserted = insert_parallel_source_headings(
+        juan, [{"label": "ctext", "rows": _CTEXT_ROWS}]
+    )
+    assert inserted == 1
+    assert xml.count("勸學") == 1
+    assert '<head type="section">修身</head>' in xml
+
+
+def test_sources_without_heading_rows_are_left_alone():
+    assert insert_parallel_source_headings(_JUAN, [{"label": "paste", "text": "甲乙"}]) == (_JUAN, 0)

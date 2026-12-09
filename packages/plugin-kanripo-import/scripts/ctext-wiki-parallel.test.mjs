@@ -6,7 +6,9 @@ import {
   isCtextCaptchaPage,
   listWikiCatalog,
   parseCtextWikiUrl,
+  parseWikiPage,
   parseWikiResIndex,
+  structureRows,
 } from './ctext-wiki-parallel.mjs';
 
 const RES_INDEX_SNIPPET = `
@@ -58,4 +60,21 @@ test('chapterUrlFrom builds chapter fetch URLs', () => {
     chapterUrlFrom(wiki, '793335'),
     'https://ctext.org/wiki.pl?if=gb&chapter=793335',
   );
+});
+
+const PAGE_WITH_SECTIONS = `
+<tr class="result" id="p1"><td class="ctext" colspan="2"><h3 id="勸學" class="wikisubsectiontitle">勸學</h3></td></tr>
+<tr class="result" id="p2"><td class="ctext">1</td><td class="ctext">君子曰：學不可以已。</td></tr>
+<tr class="result" id="p3"><td class="ctext" colspan="2"><h3 id="修身" class="wikisubsectiontitle">修身</h3></td></tr>
+<tr class="result" id="p4"><td class="ctext">1</td><td class="ctext">見善，修然必以自存也。</td></tr>
+`;
+
+test('structureRows keeps section headings in place for the transfer (#60)', () => {
+  const { rows } = parseWikiPage(PAGE_WITH_SECTIONS);
+  assert.deepEqual(structureRows(rows), [
+    { kind: 'heading', text: '勸學' },
+    { kind: 'content', text: '君子曰：學不可以已。' },
+    { kind: 'heading', text: '修身' },
+    { kind: 'content', text: '見善，修然必以自存也。' },
+  ]);
 });

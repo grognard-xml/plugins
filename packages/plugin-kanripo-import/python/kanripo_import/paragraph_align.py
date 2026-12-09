@@ -1133,3 +1133,82 @@ def bridge_apply_paragraph_scoped(payload: dict) -> dict:
     ]
 
     return apply_paragraph_scoped_sources(body_xml, ref_paragraphs, juan_matches, source_paragraphs)
+
+
+def source_paragraphs_from_rows(file_label: str, rows: list[dict]) -> list[SourceParagraph]:
+    """Source paragraphs from a parallel's own row structure, as the ctext fetcher returns it
+    (``[{"kind": "heading" | "content", "text": …}, …]``).
+
+    Unlike ``extract_source_paragraphs`` nothing is guessed from shape: a heading row is a
+    section heading and every content row is running text, split into sentence units the same
+    way.
+    """
+    paragraphs: list[SourceParagraph] = []
+    para_idx = 0
+    for row in rows:
+        text = str(row.get("text") or "").strip()
+        if not text:
+            continue
+        is_heading = row.get("kind") == "heading"
+        units = [text] if is_heading else split_paragraphs(text)
+        for unit in units:
+            key = normalize_para_key(unit)
+            if not key:
+                continue
+            paragraphs.append(
+                {
+                    "file": file_label,
+                    "para_idx": para_idx,
+                    "text": unit,
+                    "key": key,
+                    "heading": "section" if is_heading else None,
+                }
+            )
+            para_idx += 1
+    return paragraphs
+
+
+_EXISTING_HEAD_RE = re.compile(r"<head\b[^>]*>(.*?)</head>", re.DOTALL)
+
+
+def insert_parallel_source_headings(body_xml: str, sources: list[dict]) -> tuple[str, int]:
+    """Add a ``<head>`` for each section heading a parallel source carries in its ``rows``.
+
+    Punctuation transfer only decorates characters already in the juan, so a ctext section
+    heading never reached it (#60). Here each source's rows are matched to the juan paragraph by
+    paragraph, and every heading lands right before the paragraph its next matched row matched,
+    the same way folder-based alignment places them (``_resolve_heading_insertions``). A heading
+    whose text the juan already has as a ``<head>`` is left out. Han positions are unaffected by
+    the punctuation the transfer added, so this can run on the transferred body.
+
+    Returns the body and the number of headings inserted.
+    """
+    from kanripo_import.parallel_punct import insert_heads
+
+    xml = body_xml
+    inserted = 0
+    for source in sources:
+        rows = source.get("rows")
+        if not isinstance(rows, list) or not any(
+            isinstance(row, dict) and row.get("kind") == "heading" for row in rows
+        ):
+            continue
+        source_paragraphs = source_paragraphs_from_rows(
+            str(source.get("label") or source.get("id") or "source"), rows
+        )
+        ref_paragraphs = extract_ref_paragraphs("", xml)
+        matches = align_paragraphs(ref_paragraphs, source_paragraphs)
+        existing = {
+            han_only(match.group(1)) for match in _EXISTING_HEAD_RE.finditer(xml)
+        } - {""}
+        insertions = [
+            item
+            for item in _resolve_heading_insertions(ref_paragraphs, matches, source_paragraphs)
+            if han_only(item[2]) not in existing
+        ]
+        if not insertions:
+            continue
+        before = len(_EXISTING_HEAD_RE.findall(xml))
+        xml = insert_heads(xml, insertions)
+        inserted += len(_EXISTING_HEAD_RE.findall(xml)) - before
+    return xml, inserted
