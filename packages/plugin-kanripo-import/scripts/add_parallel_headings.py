@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Add Wikisource section headings to Kanripo juans punctuated before transfers kept them.
+
+Until grognard-xml/grognard#60 a Wikisource punctuation transfer dropped the parallel's section
+headings, so juans punctuated from it (太平御覽 from zh.wikisource) have none. This adds them
+the way the transfer now does, without re-running it: each juan's Wikisource page is fetched and
+its headings placed by ``insert_parallel_source_headings`` (a juan's own heading line, e.g.
+``<p>日下</p>``, becomes the ``<head>``; a heading whose section starts mid-paragraph is skipped).
+Only ``<div>``/``<head>`` are added and duplicate heading lines removed; punctuation, tagging and
+every other edit made since import are left as they are.
+
+DRY RUN by default: reports what would change and writes nothing. With ``--write-dir DIR`` the
+*changed* files are written there (same names), to diff against the project and copy back by
+hand. Project files are never modified by this script.
+
+The juan number in each file name (``KR3k0012_004.xml`` -> 4) fills ``--page``. Fetched pages
+are cached (``--cache``), so a second run makes no requests.
+
+    add_parallel_headings.py "…/imported/kanripo/KR3k0012 太平御覽"
+    add_parallel_headings.py DIR --juan 1-20 --write-dir /tmp/tpyl-heads
+    add_parallel_headings.py DIR --page "太平御覽/{n:04d}" --api-host zh.wikisource.org
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from lxml import etree
+
+_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_PLUGIN_ROOT / "python"))
+
+from kanripo_import.paragraph_align import (  # noqa: E402
+    _HEADING_NOTE_RE,
+    insert_parallel_source_headings,
+    normalize_para_key,
+)
+
+_WIKISOURCE_MODULE = _PLUGIN_ROOT / "scripts" / "wikisource-parallel.mjs"
+_JUAN_NUMBER_RE = re.compile(r"_(\d+)\.xml$")
+_BODY_RE = re.compile(r"(<body\b[^>]*>)(.*)(</body>)", re.DOTALL)
+_HEAD_RE = re.compile(r"<head\b[^>]*>(.*?)</head>", re.DOTALL)
+_NOTE_RE = re.compile(r"<note\b.*?</note>", re.DOTALL)
+
+# Fetch one page and print its rows, with the same parsing the transfer's fetch uses.
+_NODE_FETCH = """
+const [moduleUrl, apiHost, page] = process.argv.slice(1);
+const m = await import(moduleUrl);
+const data = await m.mediaWikiGet(apiHost, {
+  action: 'parse', page, prop: 'text', format: 'json', disableeditsection: '1',
+});
+if (data.error) { console.log(JSON.stringify({ error: data.error.info || data.error.code })); }
+else { console.log(JSON.stringify({ rows: m.htmlToParallelRows(data.parse.text['*']) })); }
+"""
+
+
+def parse_juan_filter(spec: str | None) -> set[int] | None:
+    if not spec:
+        return None
+    wanted: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if "-" in part:
+            low, high = part.split("-", 1)
+            wanted.update(range(int(low), int(high) + 1))
+        elif part:
+            wanted.add(int(part))
+    return wanted
+
+
+def fetch_rows(api_host: str, page: str, cache_dir: Path) -> tuple[list[dict] | None, str | None, bool]:
+    """Rows for ``page``, from the cache or Wikisource. Returns (rows, error, fetched)."""
+    cache_file = cache_dir / api_host / (page.replace("/", "__") + ".json")
+    if cache_file.exists():
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        return cached.get("rows"), cached.get("error"), False
+    done = subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            _NODE_FETCH,
+            _WIKISOURCE_MODULE.resolve().as_uri(),
+            api_host,
+            page,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if done.returncode != 0:
+        # Not cached: a network failure should be retried on the next run.
+        return None, (done.stderr.strip().splitlines() or ["node failed"])[-1], True
+    result = json.loads(done.stdout)
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    return result.get("rows"), result.get("error"), True
+
+
+def heading_key(text: str) -> set[str]:
+    plain = _NOTE_RE.sub("", text)
+    return {normalize_para_key(plain), normalize_para_key(_HEADING_NOTE_RE.sub("", plain))} - {""}
+
+
+def mend_file(path: Path, rows: list[dict], label: str) -> tuple[str | None, int, list[str]]:
+    """Return (new document or None, headings inserted, Wikisource headings left out)."""
+    doc = path.read_text(encoding="utf-8")
+    body_match = _BODY_RE.search(doc)
+    if not body_match:
+        raise ValueError("no <body>")
+    body = body_match.group(2)
+    new_body, inserted = insert_parallel_source_headings(body, [{"label": label, "rows": rows}])
+    present: set[str] = set()
+    for head in _HEAD_RE.findall(new_body):
+        present |= heading_key(head)
+    left_out = [
+        row["text"] for row in rows if row.get("kind") == "heading" and not heading_key(row["text"]) & present
+    ]
+    if not inserted:
+        return None, 0, left_out
+    new_doc = doc[: body_match.start(2)] + new_body + doc[body_match.end(2) :]
+    etree.fromstring(new_doc.encode("utf-8"))  # raises if the result is not well-formed
+    return new_doc, inserted, left_out
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("directory", type=Path, help="folder of imported juan files")
+    parser.add_argument("--page", default="太平御覽/{n:04d}", help="Wikisource page for juan n")
+    parser.add_argument("--api-host", default="zh.wikisource.org")
+    parser.add_argument("--juan", help="only these juan numbers, e.g. 1-20,35")
+    parser.add_argument("--write-dir", type=Path, help="write changed files here (default: dry run)")
+    parser.add_argument(
+        "--cache",
+        type=Path,
+        default=Path.home() / ".cache" / "grognard" / "wikisource-rows",
+        help="where fetched pages are kept",
+    )
+    parser.add_argument("--delay", type=float, default=1.0, help="seconds between requests")
+    args = parser.parse_args()
+
+    wanted = parse_juan_filter(args.juan)
+    files = []
+    for path in sorted(args.directory.glob("*.xml")):
+        number = _JUAN_NUMBER_RE.search(path.name)
+        if number and (wanted is None or int(number.group(1)) in wanted):
+            files.append((int(number.group(1)), path))
+    if not files:
+        print("No juan files matched.", file=sys.stderr)
+        return 1
+    if args.write_dir:
+        args.write_dir.mkdir(parents=True, exist_ok=True)
+
+    totals = {"files": 0, "changed": 0, "headings": 0, "inserted": 0, "left_out": 0, "failed": 0}
+    for number, path in files:
+        page = args.page.format(n=number)
+        rows, error, fetched = fetch_rows(args.api_host, page, args.cache)
+        if fetched:
+            time.sleep(args.delay)
+        totals["files"] += 1
+        if error or rows is None:
+            totals["failed"] += 1
+            print(f"{path.name}: {page}: {error or 'no rows'}")
+            continue
+        heading_count = sum(1 for row in rows if row.get("kind") == "heading")
+        totals["headings"] += heading_count
+        try:
+            new_doc, inserted, left_out = mend_file(path, rows, f"Wikisource: {page}")
+        except (ValueError, etree.XMLSyntaxError) as exc:
+            totals["failed"] += 1
+            print(f"{path.name}: skipped, {exc}")
+            continue
+        totals["inserted"] += inserted
+        totals["left_out"] += len(left_out)
+        note = f"  left out: {'、'.join(left_out)}" if left_out else ""
+        print(f"{path.name}: {inserted}/{heading_count} headings{note}")
+        if new_doc is not None:
+            totals["changed"] += 1
+            if args.write_dir:
+                (args.write_dir / path.name).write_text(new_doc, encoding="utf-8")
+
+    print(
+        f"\n{totals['files']} files, {totals['changed']} would change"
+        f"{' (written to ' + str(args.write_dir) + ')' if args.write_dir else ' (dry run)'}; "
+        f"{totals['inserted']} of {totals['headings']} Wikisource headings added, "
+        f"{totals['left_out']} left out, {totals['failed']} files failed."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

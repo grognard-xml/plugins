@@ -1158,13 +1158,16 @@ def bridge_apply_paragraph_scoped(payload: dict) -> dict:
     return apply_paragraph_scoped_sources(body_xml, ref_paragraphs, juan_matches, source_paragraphs)
 
 
+_HEADING_ROW_LEVELS = ("chapter", "section", "subsection")
+
+
 def source_paragraphs_from_rows(file_label: str, rows: list[dict]) -> list[SourceParagraph]:
     """Source paragraphs from a parallel's own row structure, as the ctext fetcher returns it
     (``[{"kind": "heading" | "content", "text": …}, …]``).
 
     Unlike ``extract_source_paragraphs`` nothing is guessed from shape: a heading row is a
-    section heading and every content row is running text, split into sentence units the same
-    way.
+    heading (at its ``level``, ``"section"`` when it gives none) and every content row is running
+    text, split into sentence units the same way.
     """
     paragraphs: list[SourceParagraph] = []
     para_idx = 0
@@ -1173,6 +1176,7 @@ def source_paragraphs_from_rows(file_label: str, rows: list[dict]) -> list[Sourc
         if not text:
             continue
         is_heading = row.get("kind") == "heading"
+        level = row.get("level") if row.get("level") in _HEADING_ROW_LEVELS else "section"
         units = [text] if is_heading else split_paragraphs(text)
         for unit in units:
             key = normalize_para_key(unit)
@@ -1184,7 +1188,7 @@ def source_paragraphs_from_rows(file_label: str, rows: list[dict]) -> list[Sourc
                     "para_idx": para_idx,
                     "text": unit,
                     "key": key,
-                    "heading": "section" if is_heading else None,
+                    "heading": level if is_heading else None,
                 }
             )
             para_idx += 1

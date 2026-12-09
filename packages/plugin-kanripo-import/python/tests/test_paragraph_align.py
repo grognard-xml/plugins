@@ -873,3 +873,25 @@ def test_heading_whose_section_starts_mid_paragraph_is_left_out():
     assert inserted == 1
     assert '<head type="section">槽</head><p>劉伶' in xml
     assert "杵臼</head>" not in xml
+
+
+def test_header_section_rows_nest_the_topic_under_its_bu():
+    # 太平御覽/0003: Wikisource's header gives 天部三 (chapter) and 日上 (section); the juan has
+    # both as lines of their own.
+    rows = [
+        {"kind": "heading", "level": "chapter", "text": "天部三"},
+        {"kind": "heading", "level": "section", "text": "日上"},
+        {"kind": "content", "text": "《說文》云：日者，實也，太陽之精不虧。\n\n《易》曰：《離》為日。"},
+    ]
+    juan = (
+        '<div type="juan"><p><pb n="3-1a"/>太平御覽卷第三</p><p>天部三</p><p>日上</p>'
+        "<p>《說文》云：日者，寶也，太陽之精不虧。</p><p>《易》曰：《離》為日。</p></div>"
+    )
+    xml, inserted = insert_parallel_source_headings(juan, [{"label": "W", "rows": rows}])
+    assert inserted == 2
+    assert xml == (
+        '<div type="juan"><p><pb n="3-1a"/>太平御覽卷第三</p>'
+        '<div type="chapter"><head type="chapter">天部三</head>'
+        '<div type="section"><head type="section">日上</head>'
+        "<p>《說文》云：日者，寶也，太陽之精不虧。</p><p>《易》曰：《離》為日。</p></div></div></div>"
+    )
