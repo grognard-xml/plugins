@@ -742,6 +742,7 @@ def test_tiny_orphan_before_a_match_is_claimed_by_the_following_citation():
 
 # --- #60: ctext section headings carried in the fetcher's rows -----------------------------
 
+from kanripo_import.parallel_punct import assert_well_formed  # noqa: E402
 from kanripo_import.paragraph_align import (  # noqa: E402
     insert_parallel_source_headings,
     source_paragraphs_from_rows,
@@ -793,3 +794,82 @@ def test_ctext_heading_the_juan_already_has_is_not_added_again():
 
 def test_sources_without_heading_rows_are_left_alone():
     assert insert_parallel_source_headings(_JUAN, [{"label": "paste", "text": "甲乙"}]) == (_JUAN, 0)
+
+
+# --- #60: Wikisource 太平御覽 headings (卷4 shape) ---------------------------------------------
+
+_TPYL_ROWS = [
+    {"kind": "heading", "text": "日下"},
+    {"kind": "content", "text": "《帝王世紀》曰：文王夢日月著身。\n\n又曰：漢文帝時，日中有王字。"},
+    {"kind": "heading", "text": "月"},
+    {"kind": "content", "text": "《釋名》曰：月，闕也，言滿則復缺也。\n\n又曰：朔，月之名也；朔，蘇也，月死復蘇生也。"},
+    {"kind": "heading", "text": "月蝕〈(附)〉"},
+    {"kind": "content", "text": "《易》曰：月盈則蝕。\n\n《詩》曰：彼月而食，則維其常。"},
+]
+# The juan keeps 日下 and 月蝕 as lines of their own; its 月 line was folded into the end of the
+# previous paragraph by the import ("…王字。月").
+_TPYL_JUAN = (
+    '<div type="juan"><p>日下</p>'
+    "<p>《帝王世紀》曰：文王夢日月着身。</p>"
+    "<p>又曰：漢文帝時，日中有王字。月</p>"
+    "<p>《釋名》曰：月，闕也，言滿則復鈌也。</p>"
+    "<p>又曰：朔，月之名也；朔，蘇也，月死復蘇生也。</p>"
+    '<p><pb n="4-6b"/>月蝕</p>'
+    "<p>《易》曰：月盈則蝕。</p>"
+    "<p>《詩》曰：彼月而食，則維其常。</p></div>"
+)
+
+
+def _wikisource(rows, other_rows=()):
+    return [
+        {
+            "label": "Wikisource: 太平御覽",
+            "chapters": [
+                {"id": "太平御覽/0004", "rows": rows},
+                {"id": "太平御覽/0005", "rows": list(other_rows)},
+            ],
+        }
+    ]
+
+
+def test_wikisource_headings_take_over_the_juans_own_heading_lines():
+    xml, inserted = insert_parallel_source_headings(
+        _TPYL_JUAN, _wikisource(_TPYL_ROWS), ["太平御覽/0004"]
+    )
+    assert inserted == 3
+    # 日下 and 月蝕 become heads in the juan's wording (月蝕, not 月蝕〈(附)〉), its page break kept
+    assert '<div type="section"><head type="section">日下</head><p>《帝王世紀》' in xml
+    assert '<pb n="4-6b"/></div><div type="section"><head type="section">月蝕</head><p>《易》' in xml
+    assert "<p>日下</p>" not in xml and "<p>月蝕</p>" not in xml
+    # 月 has no line of its own: it goes before 《釋名》, not before the paragraph that swallowed it
+    assert '<head type="section">月</head><p>《釋名》' in xml
+    assert_well_formed(xml)
+
+
+def test_wikisource_headings_come_only_from_the_matched_volume():
+    other = [{"kind": "heading", "text": "日上"}, {"kind": "content", "text": "《帝王世紀》曰：文王夢日月著身。"}]
+    xml, _ = insert_parallel_source_headings(
+        _TPYL_JUAN, _wikisource(_TPYL_ROWS, other), ["太平御覽/0004"]
+    )
+    assert "日上" not in xml
+    xml, inserted = insert_parallel_source_headings(_TPYL_JUAN, _wikisource(_TPYL_ROWS), [])
+    assert inserted == 0
+
+
+def test_heading_whose_section_starts_mid_paragraph_is_left_out():
+    # 卷762: the import folded 槽's entry, the 杵臼 line and 杵臼's first entry into one paragraph.
+    rows = [
+        {"kind": "heading", "text": "槽"},
+        {"kind": "content", "text": "劉伶《酒德頌》曰：先生方捧罌承槽，銜杯嗽醪。"},
+        {"kind": "heading", "text": "杵臼"},
+        {"kind": "content", "text": "《易·系辭下》曰：斷木為杵，掘地為臼。臼杵之利，萬民以濟。"},
+    ]
+    juan = (
+        '<div type="juan"><p>槽</p>'
+        "<p>劉伶《酒德頌》曰：先生方棒罌承槽，衘柸嗽醪。杵臼《易·下繫辭曰：斷木為杵，掘地為臼。"
+        "臼杵之利，萬民以濟。</p></div>"
+    )
+    xml, inserted = insert_parallel_source_headings(juan, [{"label": "W", "rows": rows}])
+    assert inserted == 1
+    assert '<head type="section">槽</head><p>劉伶' in xml
+    assert "杵臼</head>" not in xml

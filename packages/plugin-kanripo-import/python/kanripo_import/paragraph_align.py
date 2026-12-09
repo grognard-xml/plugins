@@ -73,6 +73,9 @@ _HEADING_LEVELS = {1: "section", 2: "subsection"}
 _SENTENCE_END_CHARS_RE = re.compile(r"[。！？]")
 
 DEFAULT_SIMILARITY_THRESHOLD = 0.85
+# A reference heading's inline note, ignored when comparing it with the juan's own heading line:
+# Wikisource's 月蝕〈(附)〉 is the juan's 月蝕.
+_HEADING_NOTE_RE = re.compile(r"〈[^〉]*〉|（[^）]*）|\([^)]*\)")
 # Containment scoring (see `_containment_ratio`) is specifically designed to
 # handle large length mismatches -- a short Kanripo <p> fragment fully inside
 # a much longer reference-source sentence is exactly the common, correct
@@ -924,7 +927,24 @@ def _resolve_heading_insertions(
     juan_numeric_key = _numeric_juan_key(juan_id)
     ref_by_key = {(r["juan_id"], r["para_idx"]): r for r in ref_paragraphs}
 
-    matched_by_source: dict[tuple[str, int], int] = {}
+    # A match that starts at a source paragraph places it at its own ref paragraph's start. A
+    # source paragraph that only falls inside a merged window lies somewhere within a juan
+    # paragraph: there is no paragraph boundary to put a heading on, so a heading anchored there
+    # is left out (as ``insert_heads`` does for mid-paragraph positions) instead of being moved to
+    # that paragraph's start, which is a section early (太平御覽 卷4's "…事在可疑。月(月蝕附)",
+    # 卷762's "…承槽，衘柸嗽醪。杵臼《易…").
+    # A juan paragraph that is only a heading's text is that heading's own line (太平御覽 卷1's
+    # <p>太初</p>); a short key like that is contained in its section's first line and so
+    # "matches" it, which would anchor the heading in front of its own line.
+    heading_keys = {
+        key
+        for src in source_paragraphs
+        if src.get("heading")
+        for key in (src["key"], normalize_para_key(_HEADING_NOTE_RE.sub("", src["text"])))
+        if key
+    }
+    starts: dict[tuple[str, int], int] = {}
+    interiors: dict[tuple[str, int], int] = {}
     for m in matches:
         if m["match_type"] == "unmatched" or m["ref_juan_id"] != juan_id:
             continue
@@ -936,10 +956,11 @@ def _resolve_heading_insertions(
         ):
             continue
         ref = ref_by_key.get((m["ref_juan_id"], m["ref_para_idx"]))
-        if ref is None:
+        if ref is None or ref["key"] in heading_keys:
             continue
-        for idx in range(m["source_para_idx"], m["source_para_end_idx"] + 1):
-            matched_by_source.setdefault((m["source_file"], idx), ref["han_start"])
+        starts.setdefault((m["source_file"], m["source_para_idx"]), ref["han_start"])
+        for idx in range(m["source_para_idx"] + 1, m["source_para_end_idx"] + 1):
+            interiors.setdefault((m["source_file"], idx), ref["han_start"])
 
     by_file: dict[str, list[SourceParagraph]] = {}
     for src in source_paragraphs:
@@ -953,9 +974,11 @@ def _resolve_heading_insertions(
             if not level:
                 continue
             for later in ordered[pos + 1 :]:
-                han_start = matched_by_source.get((file, later["para_idx"]))
-                if han_start is not None:
-                    insertions.append((han_start, level, src["text"]))
+                key = (file, later["para_idx"])
+                if key in starts:
+                    insertions.append((starts[key], level, src["text"]))
+                    break
+                if key in interiors:
                     break
     return insertions
 
@@ -1171,11 +1194,59 @@ def source_paragraphs_from_rows(file_label: str, rows: list[dict]) -> list[Sourc
 _EXISTING_HEAD_RE = re.compile(r"<head\b[^>]*>(.*?)</head>", re.DOTALL)
 
 
-def insert_parallel_source_headings(body_xml: str, sources: list[dict]) -> tuple[str, int]:
-    """Add a ``<head>`` for each section heading a parallel source carries in its ``rows``.
+def _heading_line_insertions(
+    ref_paragraphs: list[RefParagraph], source_paragraphs: list[SourceParagraph]
+) -> tuple[list[tuple[int, str, str]], set[int]]:
+    """Place headings on the juan's own heading lines.
 
-    Punctuation transfer only decorates characters already in the juan, so a ctext section
-    heading never reached it (#60). Here each source's rows are matched to the juan paragraph by
+    Witnesses like 太平御覽's SBCK keep each section title as a line of its own (``<p>日下</p>``),
+    so the juan already says where the heading goes. Walk the source's headings in order and take,
+    for each, the next juan paragraph that is exactly its text (a reference heading's inline note
+    ignored). The insertion point is the start of the following paragraph; ``insert_heads`` turns
+    the line itself into the ``<head>``. Returns the insertions and the source indices placed.
+    """
+    insertions: list[tuple[int, str, str]] = []
+    placed: set[int] = set()
+    cursor = 0
+    for head in source_paragraphs:
+        level = head.get("heading")
+        if not level:
+            continue
+        keys = {head["key"], normalize_para_key(_HEADING_NOTE_RE.sub("", head["text"]))} - {""}
+        for pos in range(cursor, len(ref_paragraphs)):
+            if ref_paragraphs[pos]["key"] in keys:
+                insertions.append((ref_paragraphs[pos]["han_end"], level, head["text"]))
+                placed.add(head["para_idx"])
+                cursor = pos + 1
+                break
+    return insertions, placed
+
+
+def _heading_rows(source: dict, matched_chapter_ids: set[str]) -> list[dict]:
+    """A source's rows: its own (ctext), or those of the Wikisource 卷 the transfer matched to
+    this juan. Rows from other 卷 are never used, or another juan's headings could land here."""
+    rows = source.get("rows")
+    if isinstance(rows, list):
+        return rows
+    chapters = [item for item in source.get("chapters") or [] if isinstance(item, dict)]
+    if len(chapters) > 1:
+        chapters = [item for item in chapters if str(item.get("id") or "") in matched_chapter_ids]
+    picked: list[dict] = []
+    for chapter in chapters:
+        if isinstance(chapter.get("rows"), list):
+            picked.extend(chapter["rows"])
+    return picked
+
+
+def insert_parallel_source_headings(
+    body_xml: str, sources: list[dict], matched_chapter_ids: list[str] | None = None
+) -> tuple[str, int]:
+    """Add a ``<head>`` for each section heading a parallel source carries in its ``rows`` (or,
+    for Wikisource, in the rows of the 卷 in ``matched_chapter_ids``).
+
+    Punctuation transfer only decorates characters already in the juan, so a ctext or Wikisource
+    section heading never reached it (#60). Where the juan already has the heading as a
+    paragraph of its own (太平御覽's ``<p>日下</p>``), that paragraph becomes the ``<head>``. Here each source's rows are matched to the juan paragraph by
     paragraph, and every heading lands right before the paragraph its next matched row matched,
     the same way folder-based alignment places them (``_resolve_heading_insertions``). A heading
     whose text the juan already has as a ``<head>`` is left out. Han positions are unaffected by
@@ -1187,9 +1258,10 @@ def insert_parallel_source_headings(body_xml: str, sources: list[dict]) -> tuple
 
     xml = body_xml
     inserted = 0
+    matched = {str(item) for item in matched_chapter_ids or []}
     for source in sources:
-        rows = source.get("rows")
-        if not isinstance(rows, list) or not any(
+        rows = _heading_rows(source, matched)
+        if not any(
             isinstance(row, dict) and row.get("kind") == "heading" for row in rows
         ):
             continue
@@ -1197,15 +1269,21 @@ def insert_parallel_source_headings(body_xml: str, sources: list[dict]) -> tuple
             str(source.get("label") or source.get("id") or "source"), rows
         )
         ref_paragraphs = extract_ref_paragraphs("", xml)
-        matches = align_paragraphs(ref_paragraphs, source_paragraphs)
         existing = {
             han_only(match.group(1)) for match in _EXISTING_HEAD_RE.finditer(xml)
         } - {""}
-        insertions = [
-            item
-            for item in _resolve_heading_insertions(ref_paragraphs, matches, source_paragraphs)
-            if han_only(item[2]) not in existing
+        # Headings the juan has a line for go there; the rest are anchored on the paragraph
+        # their section opens with, found by matching.
+        insertions, placed = _heading_line_insertions(ref_paragraphs, source_paragraphs)
+        unplaced = [
+            src
+            for src in source_paragraphs
+            if not (src.get("heading") and src["para_idx"] in placed)
         ]
+        if any(src.get("heading") for src in unplaced):
+            matches = align_paragraphs(ref_paragraphs, source_paragraphs)
+            insertions += _resolve_heading_insertions(ref_paragraphs, matches, unplaced)
+        insertions = [item for item in insertions if han_only(item[2]) not in existing]
         if not insertions:
             continue
         before = len(_EXISTING_HEAD_RE.findall(xml))

@@ -2669,6 +2669,45 @@ def _strip_duplicate_heading_tail(out: list[str], heading_text: str) -> None:
         del out[start:end]
 
 
+_HEADING_NOTE_RE = re.compile(r"〈[^〉]*〉|（[^）]*）|\([^)]*\)")
+_MILESTONE_ATOM_RE = re.compile(r"<(?:pb|lb|cb|milestone)\b[^>]*/>")
+_SEG_ATOM_RE = re.compile(r"</?seg\b[^>]*>")
+
+
+def _take_heading_paragraph(out: list[str], heading_text: str) -> str | None:
+    """If ``out`` ends with a paragraph that holds only ``heading_text`` — the juan's own line for
+    a heading, as in 太平御覽's ``<p>日下</p>`` — remove it and return its content for the
+    ``<head>``, so the heading is not left in twice and keeps the juan's wording. A reference
+    heading's inline notes (Wikisource's ``月蝕〈(附)〉``) are ignored when comparing. Page and line
+    breaks in that paragraph stay where they were; transfer ``<seg>`` wrappers are dropped.
+    """
+    keys = {han_only(heading_text), han_only(_HEADING_NOTE_RE.sub("", heading_text))} - {""}
+    end = len(out)
+    while end > 0 and not out[end - 1].strip():
+        end -= 1
+    if end == 0 or out[end - 1] != "</p>":
+        return None
+    start = end - 2
+    while start >= 0 and not _is_p_open(out[start]):
+        if out[start] == "</p>":
+            return None
+        start -= 1
+    if start < 0:
+        return None
+    inner = out[start + 1 : end - 1]
+    if han_only("".join(atom for atom in inner if not atom.startswith("<"))) not in keys:
+        return None
+    milestones = [atom for atom in inner if _MILESTONE_ATOM_RE.fullmatch(atom)]
+    content = [
+        atom
+        for atom in inner
+        if not _MILESTONE_ATOM_RE.fullmatch(atom) and not _SEG_ATOM_RE.fullmatch(atom)
+    ]
+    del out[start:]
+    out.extend(milestones)
+    return "".join(content).strip()
+
+
 _HEAD_LEVEL_RANK = {"chapter": 0, "section": 1, "subsection": 2}
 
 
@@ -2720,9 +2759,12 @@ def insert_heads(body_xml: str, insertions: list[tuple[int, str, str]]) -> str:
                 out.append("</div>")
         if _is_p_open(atom) and han_count in pending:
             for level, text in pending.pop(han_count):
-                _strip_duplicate_heading_tail(out, text)
+                head_text = _take_heading_paragraph(out, text)
+                if head_text is None:
+                    _strip_duplicate_heading_tail(out, text)
+                    head_text = text
                 close_same_or_deeper(level)
-                out.append(f'<div type="{level}"><head type="{level}">{text}</head>')
+                out.append(f'<div type="{level}"><head type="{level}">{head_text}</head>')
                 open_levels.append(level)
         out.append(atom)
         if HAN_RE.fullmatch(atom):
