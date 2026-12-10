@@ -979,3 +979,89 @@ def test_table_of_contents_lines_are_not_taken_for_headings():
     assert xml.startswith("<p>皇王部十一</p><p>昭襄王</p><p>孝文王</p><p>秦史紀曰")
     assert '<head type="section">昭襄王</head><p>《史記》曰：昭襄王' in xml
     assert '<head type="section">孝文王</head><p>《史記》曰：孝文王' in xml
+
+
+_MID_ROWS = [
+    {"kind": "heading", "text": "卜下"},
+    {"kind": "content", "text": "《晉書》曰：郭公者，客居河東，精於卜筮。"},
+    {"kind": "heading", "text": "蠡卜〈附〉"},
+    {"kind": "content", "text": "《春秋後語》曰：蘇秦事鬼谷子，學終辭歸。"},
+]
+_MID_JUAN = (
+    "<div><p>卜下</p><p>晉書日郭公者，客居河東，精於卜筮。"
+    '蠡卜<note type="comm">附。</note>《春秋後語》曰：蘇秦事鬼谷子，學終辭歸。</p></div>'
+)
+
+
+def test_mid_paragraph_heading_is_left_out_by_default():
+    xml, inserted = insert_parallel_source_headings(_MID_JUAN, [{"label": "W", "rows": _MID_ROWS}])
+    assert inserted == 1
+    assert "蠡卜</head>" not in xml
+
+
+def test_mid_paragraph_heading_splits_the_paragraph_when_asked():
+    # 太平御覽 卷726: the import ran 蠡卜's section into the end of 卜下's paragraph.
+    xml, inserted = insert_parallel_source_headings(
+        _MID_JUAN, [{"label": "W", "rows": _MID_ROWS}], split_paragraphs=True
+    )
+    assert inserted == 2
+    assert xml == (
+        '<div><div type="section"><head type="section">卜下</head>'
+        "<p>晉書日郭公者，客居河東，精於卜筮。</p>"
+        '</div><div type="section"><head type="section">蠡卜<note type="comm">附。</note></head>'
+        "<p>《春秋後語》曰：蘇秦事鬼谷子，學終辭歸。</p></div></div>"
+    )
+    assert_well_formed(xml)
+
+
+def test_mid_paragraph_split_never_cuts_into_a_note_or_takes_an_ordinary_line():
+    rows = [
+        {"kind": "heading", "text": "卜下"},
+        {"kind": "content", "text": "《晉書》曰：郭公者，客居河東。"},
+        {"kind": "heading", "text": "竹卜"},
+        {"kind": "content", "text": "《荊楚歲時記》曰：秋分以竹卜。"},
+    ]
+    juan = (
+        "<div><p>卜下</p><p>晉書日郭公者，客居河東。竹卜之法未詳。"
+        '<note type="comm">竹卜荊楚歲時記曰秋分以竹卜。</note></p></div>'
+    )
+    xml, inserted = insert_parallel_source_headings(
+        juan, [{"label": "W", "rows": rows}], split_paragraphs=True
+    )
+    assert inserted == 1
+    assert "竹卜</head>" not in xml
+
+
+def test_mid_paragraph_split_after_back_to_back_heads():
+    # 卷726: the 部 and the first section's heads sit together with no text between them; each
+    # must count on its own, or the later headings look misplaced and none is found.
+    rows = [{"kind": "heading", "level": "chapter", "text": "方術部七"}, *_MID_ROWS]
+    juan = _MID_JUAN.replace("<div><p>卜下</p>", "<div><p>方術部七</p><p>卜下</p>")
+    xml, inserted = insert_parallel_source_headings(
+        juan, [{"label": "W", "rows": rows}], split_paragraphs=True
+    )
+    assert inserted == 3
+    assert '<head type="section">蠡卜<note type="comm">附。</note></head>' in xml
+    assert_well_formed(xml)
+
+
+def test_mid_paragraph_split_lands_on_its_characters_after_a_reference_worded_head():
+    # A head placed in the reference's wording (no line for it in the juan) adds characters to
+    # the body; a split found after it must still land on the heading's own characters.
+    rows = [
+        {"kind": "heading", "text": "天部"},
+        {"kind": "content", "text": "《說文》曰：天，顛也，至高無上。"},
+        {"kind": "heading", "text": "蠡卜"},
+        {"kind": "content", "text": "《春秋後語》曰：蘇秦事鬼谷子，學終辭歸。"},
+    ]
+    juan = (
+        "<div><p>《說文》曰：天，顛也，至高無上。"
+        "蠡卜《春秋後語》曰：蘇秦事鬼谷子，學終辭歸。</p></div>"
+    )
+    xml, inserted = insert_parallel_source_headings(
+        juan, [{"label": "W", "rows": rows}], split_paragraphs=True
+    )
+    assert inserted == 2
+    assert '<head type="section">蠡卜</head><p>《春秋後語》曰' in xml
+    assert "至高無上。</p>" in xml
+    assert_well_formed(xml)

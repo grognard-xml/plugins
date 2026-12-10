@@ -2712,12 +2712,47 @@ def _take_heading_paragraph(out: list[str], heading_text: str) -> str | None:
 _HEAD_LEVEL_RANK = {"chapter": 0, "section": 1, "subsection": 2}
 
 
+def _track_element(stack: list[str], atom: str) -> None:
+    """Keep ``stack`` as the names of the elements open after ``atom``."""
+    if not atom.startswith("<") or atom.startswith(("<?", "<!")) or atom.endswith("/>"):
+        return
+    if atom.startswith("</"):
+        if stack:
+            stack.pop()
+        return
+    match = re.match(r"<([^\s/>]+)", atom)
+    if match:
+        stack.append(match.group(1))
+
+
+def han_atoms(body_xml: str) -> list[tuple[int, str, tuple[str, ...], int]]:
+    """Each Han character of ``body_xml`` with its position on the tape ``insert_heads``
+    counts, the names of the elements it sits in, and which ``<head>`` it is in (a running
+    count of heads, or -1), so two heads with nothing between them stay apart."""
+    stack: list[str] = []
+    head_ids: list[int] = []
+    heads = 0
+    found: list[tuple[int, str, tuple[str, ...], int]] = []
+    for atom in _iter_xml_atoms_segmented(body_xml):
+        if HAN_RE.fullmatch(atom):
+            found.append((len(found), atom, tuple(stack), head_ids[-1] if head_ids else -1))
+        depth = len(stack)
+        _track_element(stack, atom)
+        if len(stack) > depth and stack[-1] == "head":
+            heads += 1
+            head_ids.append(heads)
+        elif len(stack) < depth and head_ids and "head" not in stack:
+            head_ids.pop()
+    return found
+
+
 def insert_heads(body_xml: str, insertions: list[tuple]) -> str:
     """Wrap ``<div type="…"><head type="…">text</head>…</div>`` around each
     stretch starting at a given Han-tape position.
 
     ``insertions`` is a list of ``(han_start, level, text)`` triples (or with a fourth element,
-    a heading fused onto the start of that paragraph, moved out of it into the head) — the
+    a heading fused onto the start of that paragraph, moved out of it into the head; and with
+    a fifth, ``"split"``, a heading that begins inside a paragraph, which is split there) — the
     same ``han_start`` a ``RefParagraph`` (see paragraph_align.py) carries
     for the paragraph a heading should precede; ``level`` is ``"chapter"``,
     ``"section"`` or ``"subsection"``. A ``han_start`` that isn't itself the
@@ -2739,10 +2774,18 @@ def insert_heads(body_xml: str, insertions: list[tuple]) -> str:
     than an invalid second top-level ``<head>``.
     """
     pending: dict[int, list[tuple[str, str, str]]] = {}
+    # Headings that begin inside a paragraph: split it there (opt-in, see
+    # `_mid_paragraph_insertions` in paragraph_align.py).
+    splits: dict[int, list[tuple[str, str]]] = {}
     for han_start, level, text, *fused in insertions:
-        pending.setdefault(han_start, []).append((level, text, fused[0] if fused else ""))
-    if not pending:
+        if len(fused) > 1 and fused[1] == "split":
+            splits.setdefault(han_start, []).append((level, fused[0]))
+        else:
+            pending.setdefault(han_start, []).append((level, text, fused[0] if fused else ""))
+    if not pending and not splits:
         return body_xml
+    # Open elements of the input, to split a paragraph only at its own level.
+    stack: list[str] = []
 
     out: list[str] = []
     han_count = 0
@@ -2763,6 +2806,27 @@ def insert_heads(body_xml: str, insertions: list[tuple]) -> str:
             out.append("</div>")
 
     for atom in _iter_xml_atoms_segmented(body_xml):
+        if (
+            han_count in splits
+            and not fused_left
+            and fused_head < 0
+            and HAN_RE.fullmatch(atom)
+            and stack[-1:] == ["p"]
+            and (len(stack) < 2 or stack[-2] in ("div", "body"))
+        ):
+            level, chars = splits.pop(han_count)[0]
+            # At the paragraph's very start there is nothing to close: move its opening tag
+            # after the head instead.
+            reopen = out.pop() if out and _is_p_open(out[-1]) else None
+            if reopen is None:
+                out.append("</p>")
+            close_same_or_deeper(level)
+            out.append(f'<div type="{level}"><head type="{level}">{chars}</head>')
+            open_levels.append(level)
+            fused_head = len(out) - 1
+            out.append(reopen or "<p>")
+            fused_left = list(chars)
+        _track_element(stack, atom)
         if fused_left and HAN_RE.fullmatch(atom):
             if atom == fused_left[0]:
                 fused_left.pop(0)

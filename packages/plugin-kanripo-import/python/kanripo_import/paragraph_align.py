@@ -1321,8 +1321,111 @@ def _heading_rows(source: dict, matched_chapter_ids: set[str]) -> list[dict]:
     return picked
 
 
+def _mid_paragraph_insertions(
+    xml: str, source_paragraphs: list[SourceParagraph]
+) -> list[tuple]:
+    """Headings the juan has no line for because the import ran their section into the
+    paragraph before (太平御覽 卷726 "…牛蹄卜《…》曰…" inside one long paragraph).
+
+    The source's headings are walked in order against the ``<head>``s the juan already has; a
+    missing one is looked for between its neighbours, as the heading's characters followed by
+    text that opens like its section's first line in the source (``_opens_like``). Only text
+    directly inside a ``<p>`` counts, never a note or another head. Each hit is an insertion
+    with ``"split"``, for ``insert_heads`` to split the paragraph there.
+    """
+    from kanripo_import.parallel_punct import han_atoms
+
+    atoms = han_atoms(xml)
+    # Existing heads, in document order: (tape position, key), a head's notes left out.
+    head_chars: dict[int, list[tuple[int, str]]] = {}
+    for pos, char, stack, head_id in atoms:
+        if head_id >= 0:
+            chars = head_chars.setdefault(head_id, [])
+            if "note" not in stack:
+                chars.append((pos, char))
+    doc_heads = [
+        (chars[0][0], normalize_para_key("".join(char for _, char in chars)))
+        for _, chars in sorted(head_chars.items())
+        if chars
+    ]
+    # Running text: a paragraph's characters, tagged names included, notes and heads not; with
+    # their tape positions and whether each sits directly in the <p> (where a split can go).
+    text = [
+        (pos, char, stack[-1:] == ("p",))
+        for pos, char, stack, _ in atoms
+        if "p" in stack and "note" not in stack and "head" not in stack
+    ]
+    tape = "".join(item[1] for item in text)
+
+    by_idx = {p["para_idx"]: p for p in source_paragraphs}
+    insertions: list[tuple] = []
+    lower, next_head = -1, 0
+    for head in source_paragraphs:
+        level = head.get("heading")
+        if not level:
+            continue
+        key = normalize_para_key(_HEADING_NOTE_RE.sub("", head["text"]))
+        # A head placed earlier keeps the reference's note (楚義帝〈附〉).
+        keys = {key, head["key"]}
+        found = next(
+            (k for k in range(next_head, len(doc_heads)) if doc_heads[k][1] in keys), None
+        )
+        if found is not None:
+            lower, next_head = doc_heads[found][0], found + 1
+            continue
+        if any(doc_key in keys for _, doc_key in doc_heads):
+            # Placed already, out of the source's order (卷239's 鎮東將軍 on a contents line):
+            # never a second time.
+            continue
+        first = by_idx.get(head["para_idx"] + 1)
+        if not key or first is None or first.get("heading"):
+            continue
+        upper = doc_heads[next_head][0] if next_head < len(doc_heads) else float("inf")
+        start = 0
+        while (at := tape.find(key, start)) >= 0:
+            start = at + 1
+            pos = text[at][0]
+            if pos <= lower:
+                continue
+            if pos >= upper:
+                break
+            if not text[at][2] or text[at + len(key) - 1][0] - pos != len(key) - 1:
+                continue
+            if _opens_like(tape[at + len(key) :], first["key"], len(key)):
+                chars = tape[at : at + len(key)]
+                insertions.append((pos, level, chars, chars, "split"))
+                lower = pos
+                break
+    return insertions
+
+
+def _map_tape_positions(from_xml: str, to_xml: str, insertions: list[tuple]) -> list[tuple]:
+    """Move insertions found on ``from_xml``'s Han tape to the same characters in ``to_xml``,
+    dropping any whose characters are not there unchanged."""
+    from kanripo_import.parallel_punct import han_atoms
+
+    if not insertions:
+        return []
+    source = "".join(atom[1] for atom in han_atoms(from_xml))
+    target = "".join(atom[1] for atom in han_atoms(to_xml))
+    mapping: dict[int, int] = {}
+    for block in SequenceMatcher(a=source, b=target, autojunk=False).get_matching_blocks():
+        for offset in range(block.size):
+            mapping[block.a + offset] = block.b + offset
+    mapped = []
+    for pos, *rest in insertions:
+        chars = rest[2]
+        ends = [mapping.get(pos + offset) for offset in range(len(chars))]
+        if ends[0] is not None and ends == list(range(ends[0], ends[0] + len(chars))):
+            mapped.append((ends[0], *rest))
+    return mapped
+
+
 def insert_parallel_source_headings(
-    body_xml: str, sources: list[dict], matched_chapter_ids: list[str] | None = None
+    body_xml: str,
+    sources: list[dict],
+    matched_chapter_ids: list[str] | None = None,
+    split_paragraphs: bool = False,
 ) -> tuple[str, int]:
     """Add a ``<head>`` for each section heading a parallel source carries in its ``rows`` (or,
     for Wikisource, in the rows of the 卷 in ``matched_chapter_ids``).
@@ -1334,6 +1437,10 @@ def insert_parallel_source_headings(
     the same way folder-based alignment places them (``_resolve_heading_insertions``). A heading
     whose text the juan already has as a ``<head>`` is left out. Han positions are unaffected by
     the punctuation the transfer added, so this can run on the transferred body.
+
+    With ``split_paragraphs``, a heading whose section the import ran into the middle of a
+    paragraph is placed too, by splitting that paragraph (``_mid_paragraph_insertions``). This
+    changes the juan's paragraphing, so it is off unless asked for.
 
     Returns the body and the number of headings inserted.
     """
@@ -1367,9 +1474,18 @@ def insert_parallel_source_headings(
             matches = align_paragraphs(ref_paragraphs, source_paragraphs)
             insertions += _resolve_heading_insertions(ref_paragraphs, matches, unplaced)
         insertions = [item for item in insertions if han_only(item[2]) not in existing]
-        if not insertions:
+        if not insertions and not split_paragraphs:
             continue
         before = len(_EXISTING_HEAD_RE.findall(xml))
-        xml = insert_heads(xml, insertions)
+        placed_xml = insert_heads(xml, insertions)
+        if split_paragraphs:
+            # Found on the placed body, applied with the rest in one pass over `xml`, so a split
+            # heading closes the section before it like any other. Placing heads can add a
+            # reference-worded head or drop a duplicate heading tail, so positions are mapped.
+            splits = _mid_paragraph_insertions(placed_xml, source_paragraphs)
+            splits = _map_tape_positions(placed_xml, xml, splits)
+            if splits:
+                placed_xml = insert_heads(xml, insertions + splits)
+        xml = placed_xml
         inserted += len(_EXISTING_HEAD_RE.findall(xml)) - before
     return xml, inserted

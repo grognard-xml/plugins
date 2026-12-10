@@ -117,7 +117,10 @@ def cli_main() -> None:
         from kanripo_import.paragraph_align import insert_parallel_source_headings
 
         body_with_heads, heads_inserted = insert_parallel_source_headings(
-            result["body_xml"], sources, result.get("matched_chapter_ids")
+            result["body_xml"],
+            sources,
+            result.get("matched_chapter_ids"),
+            split_paragraphs=bool(payload.get("split_paragraphs")),
         )
         if heads_inserted:
             result["body_xml"] = body_with_heads

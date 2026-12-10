@@ -5,9 +5,12 @@ Until grognard-xml/grognard#60 a Wikisource punctuation transfer dropped the par
 headings, so juans punctuated from it (太平御覽 from zh.wikisource) have none. This adds them
 the way the transfer now does, without re-running it: each juan's Wikisource page is fetched and
 its headings placed by ``insert_parallel_source_headings`` (a juan's own heading line, e.g.
-``<p>日下</p>``, becomes the ``<head>``; a heading whose section starts mid-paragraph is skipped).
-Only ``<div>``/``<head>`` are added and duplicate heading lines removed; punctuation, tagging and
-every other edit made since import are left as they are.
+``<p>日下</p>``, becomes the ``<head>``; a heading whose section starts mid-paragraph is skipped
+unless ``--split-paragraphs`` is given, which splits that paragraph at the heading). Only
+``<div>``/``<head>`` are added, duplicate heading lines removed and, with ``--split-paragraphs``,
+paragraphs split; punctuation, tagging and every other edit made since import are left as they
+are. ``--report FILE`` writes the headings still left out to a TSV, with the heading before each
+and the start of its section, to place by hand.
 
 DRY RUN by default: reports what would change and writes nothing. With ``--write-dir DIR`` the
 *changed* files are written there (same names), to diff against the project and copy back by
@@ -19,6 +22,7 @@ still picks up fixes to the parser.
 
     add_parallel_headings.py "…/imported/kanripo/KR3k0012 太平御覽"
     add_parallel_headings.py DIR --juan 1-20 --write-dir /tmp/tpyl-heads
+    add_parallel_headings.py DIR --split-paragraphs --write-dir /tmp/tpyl-heads --report left.tsv
     add_parallel_headings.py DIR --page "太平御覽/{n:04d}" --api-host zh.wikisource.org
 """
 
@@ -130,14 +134,37 @@ def heading_key(text: str) -> set[str]:
     return {normalize_para_key(plain), normalize_para_key(_HEADING_NOTE_RE.sub("", plain))} - {""}
 
 
-def mend_file(path: Path, rows: list[dict], label: str) -> tuple[str | None, int, list[str]]:
+def report_lines(rows: list[dict], left_out: list[str]) -> list[str]:
+    """For each heading left out: the heading before it in the source and the start of its
+    section, enough to find the spot in the juan by hand."""
+    lines = []
+    missing = set(left_out)
+    previous = ""
+    for index, row in enumerate(rows):
+        if row.get("kind") != "heading":
+            continue
+        if row["text"] in missing:
+            following = next(
+                (r["text"] for r in rows[index + 1 :] if r.get("kind") == "content"), ""
+            )
+            opening = " ".join(following.split())[:30]
+            lines.append(f"{row['text']}\t{previous}\t{opening}")
+        previous = row["text"]
+    return lines
+
+
+def mend_file(
+    path: Path, rows: list[dict], label: str, split_paragraphs: bool = False
+) -> tuple[str | None, int, list[str]]:
     """Return (new document or None, headings inserted, Wikisource headings left out)."""
     doc = path.read_text(encoding="utf-8")
     body_match = _BODY_RE.search(doc)
     if not body_match:
         raise ValueError("no <body>")
     body = body_match.group(2)
-    new_body, inserted = insert_parallel_source_headings(body, [{"label": label, "rows": rows}])
+    new_body, inserted = insert_parallel_source_headings(
+        body, [{"label": label, "rows": rows}], split_paragraphs=split_paragraphs
+    )
     present: set[str] = set()
     for head in _HEAD_RE.findall(new_body):
         present |= heading_key(head)
@@ -167,6 +194,16 @@ def main() -> int:
         help="where fetched pages are kept",
     )
     parser.add_argument("--delay", type=float, default=1.0, help="seconds between requests")
+    parser.add_argument(
+        "--split-paragraphs",
+        action="store_true",
+        help="also place a heading whose section starts inside a paragraph, splitting it there",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        help="write the headings left out to this TSV, with where each should go, to fix by hand",
+    )
     args = parser.parse_args()
 
     wanted = parse_juan_filter(args.juan)
@@ -181,6 +218,7 @@ def main() -> int:
     if args.write_dir:
         args.write_dir.mkdir(parents=True, exist_ok=True)
 
+    report: list[str] = ["file\theading\tafter heading\tsection opens with"]
     totals = {"files": 0, "changed": 0, "headings": 0, "inserted": 0, "left_out": 0, "failed": 0}
     for number, path in files:
         page = args.page.format(n=number)
@@ -195,13 +233,16 @@ def main() -> int:
         heading_count = sum(1 for row in rows if row.get("kind") == "heading")
         totals["headings"] += heading_count
         try:
-            new_doc, inserted, left_out = mend_file(path, rows, f"Wikisource: {page}")
+            new_doc, inserted, left_out = mend_file(
+                path, rows, f"Wikisource: {page}", args.split_paragraphs
+            )
         except (ValueError, etree.XMLSyntaxError) as exc:
             totals["failed"] += 1
             print(f"{path.name}: skipped, {exc}")
             continue
         totals["inserted"] += inserted
         totals["left_out"] += len(left_out)
+        report.extend(f"{path.name}\t{line}" for line in report_lines(rows, left_out))
         note = f"  left out: {'、'.join(left_out)}" if left_out else ""
         print(f"{path.name}: {inserted}/{heading_count} headings{note}")
         if new_doc is not None:
@@ -209,6 +250,8 @@ def main() -> int:
             if args.write_dir:
                 (args.write_dir / path.name).write_text(new_doc, encoding="utf-8")
 
+    if args.report:
+        args.report.write_text("\n".join(report) + "\n", encoding="utf-8")
     print(
         f"\n{totals['files']} files, {totals['changed']} would change"
         f"{' (written to ' + str(args.write_dir) + ')' if args.write_dir else ' (dry run)'}; "
