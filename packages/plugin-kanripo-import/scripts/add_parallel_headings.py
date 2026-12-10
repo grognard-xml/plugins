@@ -14,7 +14,8 @@ DRY RUN by default: reports what would change and writes nothing. With ``--write
 hand. Project files are never modified by this script.
 
 The juan number in each file name (``KR3k0012_004.xml`` -> 4) fills ``--page``. Fetched pages
-are cached (``--cache``), so a second run makes no requests.
+are cached as HTML (``--cache``) and parsed on every run, so a second run makes no requests and
+still picks up fixes to the parser.
 
     add_parallel_headings.py "…/imported/kanripo/KR3k0012 太平御覽"
     add_parallel_headings.py DIR --juan 1-20 --write-dir /tmp/tpyl-heads
@@ -48,15 +49,23 @@ _BODY_RE = re.compile(r"(<body\b[^>]*>)(.*)(</body>)", re.DOTALL)
 _HEAD_RE = re.compile(r"<head\b[^>]*>(.*?)</head>", re.DOTALL)
 _NOTE_RE = re.compile(r"<note\b.*?</note>", re.DOTALL)
 
-# Fetch one page and print its rows, with the same parsing the transfer's fetch uses.
-_NODE_FETCH = """
-const [moduleUrl, apiHost, page] = process.argv.slice(1);
+# Fetch one page's HTML (mode "fetch"), or parse HTML from stdin into rows (mode "rows"), with
+# the same code the transfer's fetch uses.
+_NODE_HELPER = """
+const [moduleUrl, mode, apiHost, page] = process.argv.slice(1);
 const m = await import(moduleUrl);
-const data = await m.mediaWikiGet(apiHost, {
-  action: 'parse', page, prop: 'text', format: 'json', disableeditsection: '1',
-});
-if (data.error) { console.log(JSON.stringify({ error: data.error.info || data.error.code })); }
-else { console.log(JSON.stringify({ rows: m.htmlToParallelRows(data.parse.text['*']) })); }
+if (mode === 'fetch') {
+  const data = await m.mediaWikiGet(apiHost, {
+    action: 'parse', page, prop: 'text', format: 'json', disableeditsection: '1',
+  });
+  console.log(JSON.stringify(data.error
+    ? { error: data.error.info || data.error.code }
+    : { html: data.parse.text['*'] }));
+} else {
+  let html = '';
+  for await (const chunk of process.stdin) html += chunk;
+  console.log(JSON.stringify(m.htmlToParallelRows(html)));
+}
 """
 
 
@@ -74,33 +83,46 @@ def parse_juan_filter(spec: str | None) -> set[int] | None:
     return wanted
 
 
-def fetch_rows(api_host: str, page: str, cache_dir: Path) -> tuple[list[dict] | None, str | None, bool]:
-    """Rows for ``page``, from the cache or Wikisource. Returns (rows, error, fetched)."""
-    cache_file = cache_dir / api_host / (page.replace("/", "__") + ".json")
-    if cache_file.exists():
-        cached = json.loads(cache_file.read_text(encoding="utf-8"))
-        return cached.get("rows"), cached.get("error"), False
-    done = subprocess.run(
+def _node(mode: str, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
         [
             "node",
             "--input-type=module",
             "-e",
-            _NODE_FETCH,
+            _NODE_HELPER,
             _WIKISOURCE_MODULE.resolve().as_uri(),
-            api_host,
-            page,
+            mode,
+            *args,
         ],
+        input=stdin,
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+def fetch_rows(api_host: str, page: str, cache_dir: Path) -> tuple[list[dict] | None, str | None, bool]:
+    """Rows for ``page``. The page's HTML is cached and parsed on every run, so a fix to the
+    parser applies without fetching again. Returns (rows, error, fetched)."""
+    cache_file = cache_dir / api_host / (page.replace("/", "__") + ".html.json")
+    fetched = False
+    if cache_file.exists():
+        page_data = json.loads(cache_file.read_text(encoding="utf-8"))
+    else:
+        done = _node("fetch", api_host, page)
+        fetched = True
+        if done.returncode != 0:
+            # Not cached: a network failure should be retried on the next run.
+            return None, (done.stderr.strip().splitlines() or ["node failed"])[-1], fetched
+        page_data = json.loads(done.stdout)
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps(page_data, ensure_ascii=False), encoding="utf-8")
+    if page_data.get("error"):
+        return None, page_data["error"], fetched
+    done = _node("rows", stdin=page_data.get("html") or "")
     if done.returncode != 0:
-        # Not cached: a network failure should be retried on the next run.
-        return None, (done.stderr.strip().splitlines() or ["node failed"])[-1], True
-    result = json.loads(done.stdout)
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    cache_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-    return result.get("rows"), result.get("error"), True
+        return None, (done.stderr.strip().splitlines() or ["node failed"])[-1], fetched
+    return json.loads(done.stdout), None, fetched
 
 
 def heading_key(text: str) -> set[str]:

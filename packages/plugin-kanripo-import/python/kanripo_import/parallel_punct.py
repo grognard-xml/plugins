@@ -11,6 +11,7 @@ from bisect import bisect_left, bisect_right
 from difflib import SequenceMatcher
 from typing import TypedDict
 from xml.etree import ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
 
 from kanripo_import.fast_align import haystack_for, matching_blocks
 
@@ -2711,11 +2712,12 @@ def _take_heading_paragraph(out: list[str], heading_text: str) -> str | None:
 _HEAD_LEVEL_RANK = {"chapter": 0, "section": 1, "subsection": 2}
 
 
-def insert_heads(body_xml: str, insertions: list[tuple[int, str, str]]) -> str:
+def insert_heads(body_xml: str, insertions: list[tuple]) -> str:
     """Wrap ``<div type="…"><head type="…">text</head>…</div>`` around each
     stretch starting at a given Han-tape position.
 
-    ``insertions`` is a list of ``(han_start, level, text)`` triples — the
+    ``insertions`` is a list of ``(han_start, level, text)`` triples (or with a fourth element,
+    a heading fused onto the start of that paragraph, moved out of it into the head) — the
     same ``han_start`` a ``RefParagraph`` (see paragraph_align.py) carries
     for the paragraph a heading should precede; ``level`` is ``"chapter"``,
     ``"section"`` or ``"subsection"``. A ``han_start`` that isn't itself the
@@ -2736,15 +2738,23 @@ def insert_heads(body_xml: str, insertions: list[tuple[int, str, str]]) -> str:
     own file-opening line), which becomes a new top-level sibling div rather
     than an invalid second top-level ``<head>``.
     """
-    pending: dict[int, list[tuple[str, str]]] = {}
-    for han_start, level, text in insertions:
-        pending.setdefault(han_start, []).append((level, text))
+    pending: dict[int, list[tuple[str, str, str]]] = {}
+    for han_start, level, text, *fused in insertions:
+        pending.setdefault(han_start, []).append((level, text, fused[0] if fused else ""))
     if not pending:
         return body_xml
 
     out: list[str] = []
     han_count = 0
     open_levels: list[str] = []
+    # Characters of a heading fused onto the start of the paragraph being opened, still to be
+    # moved out of it into the <head> already written (see `_heading_line_insertions`).
+    fused_left: list[str] = []
+    # Once those are out, a note right after them is the heading's (卷726 "卜下<note>諸雜卜附。
+    # </note>…"): it moves into the head too. `fused_head` is the head's index in `out`.
+    fused_head = -1
+    note_atoms: list[str] = []
+    note_depth = 0
 
     def close_same_or_deeper(level: str) -> None:
         rank = _HEAD_LEVEL_RANK.get(level, 1)
@@ -2753,19 +2763,52 @@ def insert_heads(body_xml: str, insertions: list[tuple[int, str, str]]) -> str:
             out.append("</div>")
 
     for atom in _iter_xml_atoms_segmented(body_xml):
+        if fused_left and HAN_RE.fullmatch(atom):
+            if atom == fused_left[0]:
+                fused_left.pop(0)
+                han_count += 1
+                continue
+            fused_left = []
+            fused_head = -1
+        if fused_head >= 0 and not fused_left:
+            if note_depth == 0 and not atom.startswith("<note"):
+                fused_head = -1
+            else:
+                note_atoms.append(atom)
+                if atom.startswith("<note") and not atom.endswith("/>"):
+                    note_depth += 1
+                elif atom == "</note>":
+                    note_depth -= 1
+                if HAN_RE.fullmatch(atom):
+                    han_count += 1
+                if note_depth == 0:
+                    out[fused_head] = out[fused_head].replace(
+                        "</head>", "".join(note_atoms) + "</head>"
+                    )
+                    note_atoms = []
+                    fused_head = -1
+                continue
         if atom == "</div>":
             while open_levels:
                 open_levels.pop()
                 out.append("</div>")
         if _is_p_open(atom) and han_count in pending:
-            for level, text in pending.pop(han_count):
-                head_text = _take_heading_paragraph(out, text)
-                if head_text is None:
-                    _strip_duplicate_heading_tail(out, text)
-                    head_text = text
+            for level, text, fused in pending.pop(han_count):
+                if fused:
+                    head_text = fused
+                    fused_left = list(fused)
+                else:
+                    head_text = _take_heading_paragraph(out, text)
+                    if head_text is None:
+                        _strip_duplicate_heading_tail(out, text)
+                        # Reference text, not XML: Wikisource writes composite characters as
+                        # `<耒君>` (太平御覽 卷824), which must not turn into a tag.
+                        head_text = xml_escape(text)
                 close_same_or_deeper(level)
                 out.append(f'<div type="{level}"><head type="{level}">{head_text}</head>')
                 open_levels.append(level)
+                if fused:
+                    fused_head = len(out) - 1
         out.append(atom)
         if HAN_RE.fullmatch(atom):
             han_count += 1

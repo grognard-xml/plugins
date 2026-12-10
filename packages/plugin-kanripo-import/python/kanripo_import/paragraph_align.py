@@ -1198,18 +1198,74 @@ def source_paragraphs_from_rows(file_label: str, rows: list[dict]) -> list[Sourc
 _EXISTING_HEAD_RE = re.compile(r"<head\b[^>]*>(.*?)</head>", re.DOTALL)
 
 
+_FUSED_OPENING_CHARS = 8
+# How far past the heading the entry may start: 卷726's "卜下" is followed by its note 諸雜卜附.
+_FUSED_OPENING_SLACK = 8
+# A heading of two characters or more at a paragraph's start is already strong evidence, and some
+# juans are rough OCR (卷727 "《說文》日筭易卦用蓍" for 《說文》曰：筮易卦用著); a one-character
+# heading needs a close match so it can't take the first character of an ordinary line.
+_FUSED_OPENING_MIN_RATIO = {1: 0.75}
+_FUSED_OPENING_DEFAULT_RATIO = 0.5
+
+
+def _opens_like(rest: str, first_key: str, heading_len: int) -> bool:
+    """Whether juan text ``rest`` begins like a section's first line (keys, Han only)."""
+    # 日 for 曰 is the commonest misreading in these transcriptions.
+    rest, first_key = rest.replace("日", "曰"), first_key.replace("日", "曰")
+    b = first_key[:_FUSED_OPENING_CHARS]
+    if len(b) < 2:
+        return False
+    need = _FUSED_OPENING_MIN_RATIO.get(heading_len, _FUSED_OPENING_DEFAULT_RATIO)
+    for offset in range(_FUSED_OPENING_SLACK + 1):
+        a = rest[offset : offset + _FUSED_OPENING_CHARS]
+        if len(a) < 2:
+            break
+        if SequenceMatcher(a=a, b=b, autojunk=False).ratio() >= need:
+            return True
+    return False
+
+
+def _in_heading_run(
+    ref_paragraphs: list[RefParagraph], pos: int, own: set[str], all_keys: set[str]
+) -> bool:
+    """Whether the juan line at ``pos`` sits next to a line naming another heading."""
+    for near in (pos - 1, pos + 1):
+        if 0 <= near < len(ref_paragraphs):
+            key = ref_paragraphs[near]["key"]
+            if key in all_keys and key not in own:
+                return True
+    return False
+
+
 def _heading_line_insertions(
     ref_paragraphs: list[RefParagraph], source_paragraphs: list[SourceParagraph]
-) -> tuple[list[tuple[int, str, str]], set[int]]:
+) -> tuple[list[tuple], set[int]]:
     """Place headings on the juan's own heading lines.
 
     Witnesses like 太平御覽's SBCK keep each section title as a line of its own (``<p>日下</p>``),
     so the juan already says where the heading goes. Walk the source's headings in order and take,
     for each, the next juan paragraph that is exactly its text (a reference heading's inline note
     ignored). The insertion point is the start of the following paragraph; ``insert_heads`` turns
-    the line itself into the ``<head>``. Returns the insertions and the source indices placed.
+    the line itself into the ``<head>``.
+
+    The import often joined a heading line to the entry after it (``<p>知人上《尚書》：…</p>``).
+    When a heading has no line of its own, a paragraph that starts with its text *and* goes on
+    like the section's first line in the source is taken instead: the heading is inserted at that
+    paragraph's start with a fourth element, the juan's own characters for it, which
+    ``insert_heads`` moves out of the paragraph into the ``<head>``. Requiring the opening to
+    match keeps a one-character heading (井, 姑) from taking the first character of a real line.
+
+    Returns the insertions and the source indices placed.
     """
-    insertions: list[tuple[int, str, str]] = []
+    by_idx = {p["para_idx"]: p for p in source_paragraphs}
+    all_keys = {
+        k
+        for p in source_paragraphs
+        if p.get("heading")
+        for k in (p["key"], normalize_para_key(_HEADING_NOTE_RE.sub("", p["text"])))
+        if k
+    }
+    insertions: list[tuple] = []
     placed: set[int] = set()
     cursor = 0
     for head in source_paragraphs:
@@ -1217,9 +1273,32 @@ def _heading_line_insertions(
         if not level:
             continue
         keys = {head["key"], normalize_para_key(_HEADING_NOTE_RE.sub("", head["text"]))} - {""}
+        candidates = [
+            pos for pos in range(cursor, len(ref_paragraphs)) if ref_paragraphs[pos]["key"] in keys
+        ]
+        # Some juans open with a table of contents, one section name per line (卷86: 秦 / 昭襄王 /
+        # 孝文王 …). A line among other heading lines is a contents entry when the same name
+        # turns up again later as a line of its own: the later one is the section's heading.
+        hit = next(
+            (pos for pos in candidates if not _in_heading_run(ref_paragraphs, pos, keys, all_keys)),
+            candidates[0] if candidates else None,
+        )
+        if hit is not None:
+            insertions.append((ref_paragraphs[hit]["han_end"], level, head["text"]))
+            placed.add(head["para_idx"])
+            cursor = hit + 1
+            continue
+        first = by_idx.get(head["para_idx"] + 1)
+        if first is None or first.get("heading"):
+            continue
         for pos in range(cursor, len(ref_paragraphs)):
-            if ref_paragraphs[pos]["key"] in keys:
-                insertions.append((ref_paragraphs[pos]["han_end"], level, head["text"]))
+            ref = ref_paragraphs[pos]
+            key = next(
+                (k for k in sorted(keys, key=len, reverse=True) if ref["key"].startswith(k)), None
+            )
+            if key and len(ref["key"]) > len(key) and _opens_like(ref["key"][len(key) :], first["key"], len(key)):
+                juan_chars = han_only(ref["text"])[: len(key)]
+                insertions.append((ref["han_start"], level, juan_chars, juan_chars))
                 placed.add(head["para_idx"])
                 cursor = pos + 1
                 break

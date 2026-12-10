@@ -895,3 +895,87 @@ def test_header_section_rows_nest_the_topic_under_its_bu():
         '<div type="section"><head type="section">日上</head>'
         "<p>《說文》云：日者，寶也，太陽之精不虧。</p><p>《易》曰：《離》為日。</p></div></div></div>"
     )
+
+
+def test_heading_fused_onto_its_first_entry_is_split_off():
+    # 太平御覽 卷442: the import joined the 知人上 line to the entry after it.
+    rows = [
+        {"kind": "heading", "level": "chapter", "text": "人事部八十三"},
+        {"kind": "heading", "level": "section", "text": "知人上"},
+        {"kind": "content", "text": "《尚書》：咎繇曰：「都！在知人，在安民。」\n\n《禮記》曰：趙文子與叔譽觀乎九原。"},
+    ]
+    juan = (
+        '<div type="juan"><p>太平御覽卷第四百四十二</p><p>人事部八十三</p>'
+        "<p>知人上《尚書》：咎繇曰：「都！在知人，在安民。」</p>"
+        "<p>《禮記》曰：趙文子與叔譽觀乎九原。</p></div>"
+    )
+    xml, inserted = insert_parallel_source_headings(juan, [{"label": "W", "rows": rows}])
+    assert inserted == 2
+    assert (
+        '<div type="chapter"><head type="chapter">人事部八十三</head>'
+        '<div type="section"><head type="section">知人上</head>'
+        "<p>《尚書》：咎繇曰：「都！在知人，在安民。」</p>"
+    ) in xml
+    assert_well_formed(xml)
+
+
+def test_one_character_heading_does_not_take_the_first_character_of_a_real_line():
+    # A paragraph that merely starts with the heading's character is not a fused heading unless
+    # what follows opens like the section's first line.
+    rows = [
+        {"kind": "heading", "text": "井"},
+        {"kind": "content", "text": "《易》曰：井，改邑不改井。"},
+    ]
+    juan = "<p>井田之制，古之遺法也。</p><p>《周禮》曰：九夫為井。</p>"
+    xml, inserted = insert_parallel_source_headings(juan, [{"label": "W", "rows": rows}])
+    assert inserted == 0
+    assert xml == juan
+
+
+def test_fused_heading_takes_its_own_note_along():
+    # 卷726: "卜下" fused onto its first entry, with its note (諸雜卜附) in between; rough OCR
+    # (日 for 曰) in the entry.
+    rows = [
+        {"kind": "heading", "text": "卜下"},
+        {"kind": "content", "text": "《晉書》曰：郭公者，客居河東，精於卜筮。"},
+    ]
+    juan = '<p>卜下<note type="comm">諸雜卜附。</note>晉書日郭公者，客居河東，精於卜筮。</p>'
+    xml, inserted = insert_parallel_source_headings(juan, [{"label": "W", "rows": rows}])
+    assert inserted == 1
+    assert xml == (
+        '<div type="section"><head type="section">卜下<note type="comm">諸雜卜附。</note></head>'
+        "<p>晉書日郭公者，客居河東，精於卜筮。</p></div>"
+    )
+
+
+def test_reference_heading_text_is_escaped():
+    # 太平御覽 卷824: Wikisource writes the composite character 耒+君 as <耒君>.
+    rows = [
+        {"kind": "heading", "text": "<耒君>"},
+        {"kind": "content", "text": "《毛詩·大田》曰：彼有不穫穉，此有不斂穧。"},
+    ]
+    juan = "<p>前文也。</p><p>《毛詩·大田》曰：彼有不穫穉此有不歛穧。</p>"
+    xml, inserted = insert_parallel_source_headings(juan, [{"label": "W", "rows": rows}])
+    assert inserted == 1
+    assert '<head type="section">&lt;耒君&gt;</head>' in xml
+    assert_well_formed(xml)
+
+
+def test_table_of_contents_lines_are_not_taken_for_headings():
+    # 太平御覽 卷86 opens with its section names one per line, then the text with each name again.
+    rows = [
+        {"kind": "heading", "text": "昭襄王"},
+        {"kind": "content", "text": "《史記》曰：昭襄王十九年，王為西帝。"},
+        {"kind": "heading", "text": "孝文王"},
+        {"kind": "content", "text": "《史記》曰：孝文王元年，赦罪人。"},
+    ]
+    juan = (
+        "<p>皇王部十一</p><p>昭襄王</p><p>孝文王</p><p>秦史紀曰：秦之先，帝顓頊之苗裔。</p>"
+        "<p>昭襄王</p><p>《史記》曰：昭襄王十九年，王為西帝。</p>"
+        "<p>孝文王</p><p>《史記》曰：孝文王元年，赦罪人。</p>"
+    )
+    xml, inserted = insert_parallel_source_headings(juan, [{"label": "W", "rows": rows}])
+    assert inserted == 2
+    assert xml.startswith("<p>皇王部十一</p><p>昭襄王</p><p>孝文王</p><p>秦史紀曰")
+    assert '<head type="section">昭襄王</head><p>《史記》曰：昭襄王' in xml
+    assert '<head type="section">孝文王</head><p>《史記》曰：孝文王' in xml
