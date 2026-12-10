@@ -237,7 +237,26 @@ def mend_heads(
             notes.append(f"unmatched: {name}  head={m.group(2)!r}")
         return text, None
     state["cursor"] = src.mulu.index(mu)
-    heads = "".join(f'<head type="context" n="{lv}">{t}</head>' for lv, t in mu.ancestors)
+    # Headings the old splitter folded into the title (content-less ones: a 篇 group heading, a
+    # "（第四卷-第五卷缺）" marker) that are not an ancestor of this section: the new splitter keeps
+    # them as extra context heads, ahead of the ancestors.
+    in_force = {t for _, t in mu.ancestors}
+    here = src.mulu.index(mu)
+    extras: list[tuple[int | None, str]] = []
+    for part in _folded:
+        full, level = part, None
+        for cand in reversed(src.mulu[max(0, here - 40) : here]):  # the old title was cut at a <g>
+            if cand.title == part or cand.title.startswith(part):
+                full, level = cand.title, cand.level
+                break
+        if full not in in_force and full not in [e[1] for e in extras]:
+            extras.append((level, full))
+    report["folded_headings_kept"] += len(extras)
+    def context_head(level: int | None, title: str) -> str:
+        n = f' n="{level}"' if level else ""
+        return f'<head type="context"{n}>{title}</head>'
+
+    heads = "".join(context_head(lv, t) for lv, t in [*extras, *mu.ancestors])
     if dup:
         full = _plain_key(dup.group(1), src)
         if full == mu.title and len(full) > len(_plain_key(leaf, src)) and full.startswith(_plain_key(leaf, src)):
@@ -251,7 +270,7 @@ def mend_heads(
         report["heads_already_ok"] += 1
         return text, mu
     report["heads_files_changed"] += 1
-    report["context_heads_added"] += len(mu.ancestors)
+    report["context_heads_added"] += len(mu.ancestors) + len(extras)
     if SEP in m.group(2):
         report["joined_heads_split"] += 1
     return text[: m.start()] + new + text[end:], mu
